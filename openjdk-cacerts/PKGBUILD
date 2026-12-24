@@ -4,7 +4,7 @@
 
 pkgname="carbonio-openjdk-cacerts"
 pkgver="3.134" # renovate: datasource=repology depName=arch/nss
-pkgrel="1"
+pkgrel="2"
 pkgdesc="CA Certs keystore for OpenJDK"
 arch=('any')
 maintainer="Zextras <packages@zextras.com>"
@@ -116,66 +116,77 @@ _fix_cacerts_ownership() {
   chmod 644 "${_cacerts}" || return 1
 }
 
+# Only keytool and files on disk are used here: carbonio-core may still be the
+# old version when this runs, and its zmcertmgr and zmlocalconfig do not work
+# with the new mailbox (CO-5139).
+# Keep this in one function: yap adds to a scriptlet only the helpers that the
+# scriptlet itself names, not the ones called by other helpers.
+_restore_local_cas() {
+  _save_dir="/opt/zextras/.saveconfig/carbonio-openjdk-cacerts"
+  _keytool="/opt/zextras/common/bin/keytool"
+  _ca_pem="/opt/zextras/conf/ca/ca.pem"
+  _rc=0
+
+  _pass=$(sed -n '/<key name="mailboxd_truststore_password">/,/<\/key>/s:.*<value>\(.*\)</value>.*:\1:p' \
+    /opt/zextras/conf/localconfig.xml 2>/dev/null | head -n 1 |
+    sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&quot;/"/g' -e 's/&#34;/"/g' \
+      -e "s/&apos;/'/g" -e "s/&#39;/'/g" -e 's/&amp;/\&/g')
+  export CACERTS_PASS="${_pass:-changeit}"
+
+  # The packaged truststore has the default password: set the local one.
+  if ! "${_keytool}" -list -keystore "${_cacerts}" -storepass:env CACERTS_PASS >/dev/null 2>&1; then
+    "${_keytool}" -storepasswd -keystore "${_cacerts}" \
+      -storepass changeit -new:env CACERTS_PASS || return 1
+  fi
+
+  # preinst leaves a single backup; its name has the date of that moment.
+  for _backup in "${_save_dir}"/cacerts-*; do
+    [ -f "${_backup}" ] || continue
+    echo "Restoring local CA certificates from ${_backup}"
+
+    export BACKUP_PASS="${CACERTS_PASS}"
+    if ! "${_keytool}" -list -keystore "${_backup}" -storepass:env BACKUP_PASS >/dev/null 2>&1; then
+      BACKUP_PASS="changeit"
+    fi
+    if ! _list=$("${_keytool}" -list -keystore "${_backup}" -storepass:env BACKUP_PASS 2>&1); then
+      echo "${_list}" >&2
+      _rc=1
+      continue
+    fi
+
+    while IFS= read -r _alias; do
+      [ -n "${_alias}" ] || continue
+      echo "Importing local CA ${_alias}"
+      "${_keytool}" -importkeystore -noprompt -srcalias "${_alias}" \
+        -srckeystore "${_backup}" -srcstorepass:env BACKUP_PASS \
+        -destkeystore "${_cacerts}" -deststorepass:env CACERTS_PASS </dev/null || _rc=1
+    done <<EOF
+$(echo "${_list}" | sed -n 's/^\([^,]*\),.*trustedCertEntry.*/\1/p' | grep -E 'zcs|my_ca')
+EOF
+  done
+
+  # The backup has no my_ca when a previous upgrade lost it.
+  if [ -s "${_ca_pem}" ] &&
+    ! "${_keytool}" -list -alias my_ca -keystore "${_cacerts}" -storepass:env CACERTS_PASS >/dev/null 2>&1; then
+    echo "Importing local CA my_ca from ${_ca_pem}"
+    "${_keytool}" -importcert -noprompt -alias my_ca -file "${_ca_pem}" \
+      -keystore "${_cacerts}" -storepass:env CACERTS_PASS || _rc=1
+  fi
+
+  return "${_rc}"
+}
+
 postinst__apt() {
   _cacerts="/opt/zextras/common/etc/java/cacerts"
   _fix_cacerts_ownership || echo "WARNING: failed to set ownership of ${_cacerts}." >&2
 
   if [ -f /opt/zextras/common/etc/java/.upgrade ]; then
-    rm -f /opt/zextras/common/etc/java/.upgrade
-
-    cacerts_save_dir="/opt/zextras/.saveconfig/carbonio-openjdk-cacerts"
-    cacerts_backup=${cacerts_save_dir}/cacerts-$(date +"%Y%m%d")
-
-    mailboxd_truststore_password=$(su - zextras -c "zmlocalconfig -s -m nokey mailboxd_truststore_password")
-    if [ -x /opt/zextras/bin/zmcertmgr ]; then
-      # Extract CA to /opt/zextras/conf/ca
-      su - zextras -c '/opt/zextras/bin/zmcertmgr createca'
-      # Update OpenJDK cacerts file with the CA stored in LDAP
-      su - zextras -c '/opt/zextras/bin/zmcertmgr deployca --localonly'
-
-      if [ "$mailboxd_truststore_password" != "changeit" ]; then
-        su - zextras -c "/opt/zextras/common/bin/keytool -storepasswd -keystore /opt/zextras/common/etc/java/cacerts -storepass changeit -new $mailboxd_truststore_password"
-      fi
-
-      if [ -d "$cacerts_save_dir" ]; then
-        chown zextras:zextras "$cacerts_backup"
-        chmod 644 "$cacerts_backup"
-
-        echo "Restoring certificates after upgrades from latest backup:"
-        echo "$cacerts_backup"
-        echo "please wait..."
-
-        # Extracts only local CA certificates
-        for cert in $(/opt/zextras/common/bin/keytool -list -keystore "$cacerts_backup" -storepass changeit | grep trustedCertEntry | grep "zcs\|my_ca" | grep -Eo "^[^,]*"); do
-          /opt/zextras/common/bin/keytool \
-            -exportcert \
-            -keystore "$cacerts_backup" \
-            -storepass changeit \
-            -alias "$cert" \
-            -file "$cacerts_save_dir/$cert" 2>/dev/null
-
-          # Check if it's self-signed or commercial certificate using ca-bundle.crt,
-          # created with https://curl.se/docs/mk-ca-bundle.html
-          isValid=$(openssl x509 -inform der -in "$cacerts_save_dir/$cert" -outform pem | openssl verify -CAfile /opt/zextras/common/etc/java/ca-bundle.crt 2>&1)
-
-          if [ "$isValid" = "stdin: OK" ]; then
-            echo "Skip commercial cert $cert"
-          else
-            caData=$(echo "$isValid" | grep -v 'error')
-            org=$(echo "$caData" | sed 's/= /=/g' | cut -f 4 -d '=')
-            # Sometimes openssl does not recognize all commercial certificates using verify so this check in the certdata.txt
-            # Maybe this check is not perfect but usually it removes lot of wrong imports
-            if grep -q "$org" /opt/zextras/common/etc/java/certdata.txt; then
-              echo "Skip unrecognized commercial CA $org $cert"
-            else
-              echo "Importing self-signed CA cert $cert"
-              chown zextras:zextras "$cacerts_save_dir/$cert"
-              su - zextras -c "/opt/zextras/bin/zmcertmgr addcacert $cacerts_save_dir/$cert" >/dev/null
-            fi
-          fi
-        done
-      fi
+    if ! _restore_local_cas; then
+      echo "ERROR: local CA certificates not restored in ${_cacerts}." >&2
+      echo "ERROR: the previous truststore is in /opt/zextras/.saveconfig/carbonio-openjdk-cacerts." >&2
+      exit 1
     fi
+    rm -f /opt/zextras/common/etc/java/.upgrade
   fi
 }
 
@@ -184,60 +195,11 @@ postinst__yum() {
   _fix_cacerts_ownership || echo "WARNING: failed to set ownership of ${_cacerts}." >&2
 
   if [ -f /opt/zextras/common/etc/java/.upgrade ]; then
-    rm -f /opt/zextras/common/etc/java/.upgrade
-
-    cacerts_save_dir="/opt/zextras/.saveconfig/carbonio-openjdk-cacerts"
-    cacerts_backup=${cacerts_save_dir}/cacerts-$(date +"%Y%m%d")
-
-    mailboxd_truststore_password=$(su - zextras -c "zmlocalconfig -s -m nokey mailboxd_truststore_password")
-    if [ -x /opt/zextras/bin/zmcertmgr ]; then
-      # Extract CA to /opt/zextras/conf/ca
-      su - zextras -c '/opt/zextras/bin/zmcertmgr createca'
-      # Update OpenJDK cacerts file with the CA stored in LDAP
-      su - zextras -c '/opt/zextras/bin/zmcertmgr deployca --localonly'
-
-      if [ "$mailboxd_truststore_password" != "changeit" ]; then
-        su - zextras -c "/opt/zextras/common/bin/keytool -storepasswd -keystore /opt/zextras/common/etc/java/cacerts -storepass changeit -new $mailboxd_truststore_password"
-      fi
-
-      if [ -d "$cacerts_save_dir" ]; then
-        chown zextras:zextras "$cacerts_backup"
-        chmod 644 "$cacerts_backup"
-
-        echo "Restoring certificates after upgrades from latest backup:"
-        echo "$cacerts_backup"
-        echo "please wait..."
-
-        # Extracts only local CA certificates
-        for cert in $(/opt/zextras/common/bin/keytool -list -keystore "$cacerts_backup" -storepass changeit | grep trustedCertEntry | grep "zcs\|my_ca" | grep -Eo "^[^,]*"); do
-          /opt/zextras/common/bin/keytool \
-            -exportcert \
-            -keystore "$cacerts_backup" \
-            -storepass changeit \
-            -alias "$cert" \
-            -file "$cacerts_save_dir/$cert" 2>/dev/null
-
-          # Check if it's self-signed or commercial certificate using ca-bundle.crt
-          # created with https://curl.se/docs/mk-ca-bundle.html
-          isValid=$(openssl x509 -inform der -in "$cacerts_save_dir/$cert" -outform pem | openssl verify -CAfile /opt/zextras/common/etc/java/ca-bundle.crt 2>&1)
-
-          if [ "$isValid" == "stdin: OK" ]; then
-            echo "Skip commercial cert $cert"
-          else
-            caData=$(echo "$isValid" | grep -v 'error')
-            org=$(echo "$caData" | sed 's/= /=/g' | cut -f 4 -d '=')
-            # Sometimes openssl does not recognize all commercial certificates using verify so this check in the certdata.txt
-            # Maybe this check is not perfect but usually it removes lot of wrong imports
-            if grep -q "$org" /opt/zextras/common/etc/java/certdata.txt; then
-              echo "Skip unrecognized commercial CA $org $cert"
-            else
-              echo "Importing self-signed CA cert $cert"
-              chown zextras:zextras "$cacerts_save_dir/$cert"
-              su - zextras -c "/opt/zextras/bin/zmcertmgr addcacert $cacerts_save_dir/$cert" >/dev/null
-            fi
-          fi
-        done
-      fi
+    if ! _restore_local_cas; then
+      echo "ERROR: local CA certificates not restored in ${_cacerts}." >&2
+      echo "ERROR: the previous truststore is in /opt/zextras/.saveconfig/carbonio-openjdk-cacerts." >&2
+      exit 1
     fi
+    rm -f /opt/zextras/common/etc/java/.upgrade
   fi
 }
