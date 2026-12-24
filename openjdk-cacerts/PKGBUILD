@@ -68,10 +68,12 @@ preinst__apt() {
       cacerts_save_dir="/opt/zextras/.saveconfig/carbonio-openjdk-cacerts"
       if [ ! -d "${cacerts_save_dir}" ]; then
         mkdir -p "${cacerts_save_dir}"
-      else
+      elif [ ! -f /opt/zextras/common/etc/java/.upgrade ]; then
+        # The marker is still there when the last restore failed: in that case
+        # only the old backup has the local CAs.
         rm -f ${cacerts_save_dir}/*
       fi
-      cacerts_backup=${cacerts_save_dir}/cacerts-$(date +"%Y%m%d")
+      cacerts_backup=${cacerts_save_dir}/cacerts-$(date +"%Y%m%d%H%M%S")
       cp /opt/zextras/common/etc/java/cacerts "$cacerts_backup"
 
       # Marker file to indicate in postinstall that an update was done
@@ -85,10 +87,12 @@ preinst__yum() {
     cacerts_save_dir="/opt/zextras/.saveconfig/carbonio-openjdk-cacerts"
     if [ ! -d "${cacerts_save_dir}" ]; then
       mkdir -p "${cacerts_save_dir}"
-    else
+    elif [ ! -f /opt/zextras/common/etc/java/.upgrade ]; then
+      # The marker is still there when the last restore failed: in that case
+      # only the old backup has the local CAs.
       rm -f ${cacerts_save_dir}/*
     fi
-    cacerts_backup=${cacerts_save_dir}/cacerts-$(date +"%Y%m%d")
+    cacerts_backup=${cacerts_save_dir}/cacerts-$(date +"%Y%m%d%H%M%S")
 
     cp /opt/zextras/common/etc/java/cacerts "$cacerts_backup"
 
@@ -139,7 +143,8 @@ _restore_local_cas() {
       -storepass changeit -new:env CACERTS_PASS || return 1
   fi
 
-  # preinst leaves a single backup; its name has the date of that moment.
+  # There are several backups after a failed restore. The names have the date
+  # and time, so the newest one comes last and wins.
   for _backup in "${_save_dir}"/cacerts-*; do
     [ -f "${_backup}" ] || continue
     echo "Restoring local CA certificates from ${_backup}"
@@ -184,6 +189,8 @@ postinst__apt() {
     if ! _restore_local_cas; then
       echo "ERROR: local CA certificates not restored in ${_cacerts}." >&2
       echo "ERROR: the previous truststore is in /opt/zextras/.saveconfig/carbonio-openjdk-cacerts." >&2
+      echo "ERROR: if it cannot be read, move its cacerts-* files to another folder, run" >&2
+      echo "ERROR: 'dpkg --configure -a' and import the missing CAs by hand." >&2
       exit 1
     fi
     rm -f /opt/zextras/common/etc/java/.upgrade
@@ -198,6 +205,8 @@ postinst__yum() {
     if ! _restore_local_cas; then
       echo "ERROR: local CA certificates not restored in ${_cacerts}." >&2
       echo "ERROR: the previous truststore is in /opt/zextras/.saveconfig/carbonio-openjdk-cacerts." >&2
+      echo "ERROR: if it cannot be read, move its cacerts-* files to another folder, run" >&2
+      echo "ERROR: 'dnf reinstall carbonio-openjdk-cacerts' and import the missing CAs by hand." >&2
       exit 1
     fi
     rm -f /opt/zextras/common/etc/java/.upgrade
